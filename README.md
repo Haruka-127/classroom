@@ -58,9 +58,10 @@ playback without returning to the monthly report page.
 
 When the next required material is a confirmation test or report, the
 extension leaves that chapter pending and moves to another available video in
-the same month. It stops when the selected month has no more currently
-available videos. Complete the required tests yourself, then click the rescan
-button. It never advances to another month automatically.
+the same month. When no known playable videos remain, it checks pending
+chapters once for newly available videos and continues if it finds one. If none
+are available, playback stops. Complete any remaining required tests yourself,
+then click the rescan button. It never advances to another month automatically.
 
 The month scheduler only reads the selected month's report and chapter data.
 It does not directly submit playback positions, completion states, tests, or

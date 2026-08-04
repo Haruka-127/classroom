@@ -542,14 +542,25 @@ function addBlockedChapter(
   taskTitle: string,
 ): void {
   const key = chapterKey(chapter.courseId, chapter.chapterId);
-  if (
-    state.blocked.some(
-      (blocked) => chapterKey(blocked.courseId, blocked.chapterId) === key,
-    )
-  ) {
+  const existing = state.blocked.find(
+    (blocked) => chapterKey(blocked.courseId, blocked.chapterId) === key,
+  );
+  if (existing) {
+    existing.reason = reason;
+    existing.taskTitle = taskTitle;
     return;
   }
   state.blocked.push({ ...chapter, reason, taskTitle });
+}
+
+function removeBlockedChapter(
+  state: MonthPlaybackState,
+  chapter: ScopedChapter,
+): void {
+  const key = chapterKey(chapter.courseId, chapter.chapterId);
+  state.blocked = state.blocked.filter(
+    (blocked) => chapterKey(blocked.courseId, blocked.chapterId) !== key,
+  );
 }
 
 function isTargetAllowed(
@@ -696,6 +707,13 @@ export async function advanceWithinSelectedMonth(options?: {
   }
 
   try {
+    // Chapters blocked during this pass were just inspected and must not be
+    // immediately requested again.
+    const recheckableBlockedKeys = new Set(
+      state.blocked.map((chapter) =>
+        chapterKey(chapter.courseId, chapter.chapterId),
+      ),
+    );
     const previousActiveChapterKey = state.activeChapterKey;
     if (previousActiveChapterKey) {
       const activeChapterIndex = state.chapters.findIndex(
@@ -774,6 +792,7 @@ export async function advanceWithinSelectedMonth(options?: {
       }
 
       if (inspection.type === 'completed') {
+        removeBlockedChapter(state, scopedChapter);
         state.chapterCursor = index + 1;
         await saveState(state);
         continue;
@@ -800,6 +819,7 @@ export async function advanceWithinSelectedMonth(options?: {
         throw new ApiError('Blocked a target outside the selected month.');
       }
 
+      removeBlockedChapter(state, scopedChapter);
       state.chapterCursor = index;
       state.activeChapterKey = chapterKey(
         scopedChapter.courseId,
@@ -814,6 +834,59 @@ export async function advanceWithinSelectedMonth(options?: {
 
     state.activeChapterKey = undefined;
     state.activeMovieId = undefined;
+    // No known movie remains. Refresh chapters that were already blocked once
+    // and resume only if one of them now exposes a playable movie.
+    for (const blockedChapter of [...state.blocked].sort(
+      (left, right) => left.order - right.order,
+    )) {
+      const key = chapterKey(blockedChapter.courseId, blockedChapter.chapterId);
+      if (!recheckableBlockedKeys.has(key)) continue;
+
+      const chapterIndex = state.chapters.findIndex(
+        (chapter) => chapterKey(chapter.courseId, chapter.chapterId) === key,
+      );
+      if (chapterIndex < 0) {
+        removeBlockedChapter(state, blockedChapter);
+        continue;
+      }
+
+      const scopedChapter = state.chapters[chapterIndex];
+      const inspection = inspectChapter(
+        await fetchChapter(scopedChapter, true),
+      );
+      if (inspection.type === 'completed') {
+        removeBlockedChapter(state, scopedChapter);
+        continue;
+      }
+      if (inspection.type === 'blocked') {
+        addBlockedChapter(
+          state,
+          scopedChapter,
+          inspection.reason,
+          inspection.taskTitle,
+        );
+        continue;
+      }
+
+      const target: MovieTarget = {
+        courseId: scopedChapter.courseId,
+        chapterId: scopedChapter.chapterId,
+        movieId: inspection.movieId,
+      };
+      if (!isTargetAllowed(state, target)) {
+        throw new ApiError('Blocked a target outside the selected month.');
+      }
+
+      removeBlockedChapter(state, scopedChapter);
+      state.chapterCursor = chapterIndex;
+      state.activeChapterKey = key;
+      state.activeMovieId = target.movieId;
+      state.status = 'navigating';
+      await saveState(state);
+      navigateToTarget(state, target);
+      return { type: 'navigating', target };
+    }
+
     if (state.blocked.length > 0) {
       state.status = 'waiting-human';
       await saveState(state);
