@@ -41,6 +41,26 @@ Build the extension.
 pnpm build
 ```
 
+### Play reports for one month
+
+1. Open **My Course** and select the report month you want to study.
+2. On the monthly report page, click the `○月を再生` button.
+3. The extension plays available required videos for that month only.
+
+The selected month is remembered, and its button remains available on every
+ZEN Study page. You can use the same button to stop or restart that month's
+playback without returning to the monthly report page.
+
+When the next required material is a confirmation test or report, the
+extension leaves that chapter pending and moves to another available video in
+the same month. It stops when the selected month has no more currently
+available videos. Complete the required tests yourself, then click the rescan
+button. It never advances to another month automatically.
+
+The month scheduler only reads the selected month's report and chapter data.
+It does not directly submit playback positions, completion states, tests, or
+reports.
+
 The following process is different for each browser, so please refer to the section for your browser
 
 ### Chrome

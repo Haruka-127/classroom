@@ -1,4 +1,18 @@
 import logger from 'logger';
+import {
+  MONTH_PLAYBACK_SCOPE_KEY,
+  MONTH_PLAYBACK_STATE_KEY,
+  type MonthPlaybackResult,
+  advanceWithinSelectedMonth,
+  getMonthPlaybackState,
+  getMonthScopeFromLocation,
+  getRememberedMonthScope,
+  isMonthPlaybackOwnedByThisTab,
+  isMonthPlaybackRunning,
+  startMonthPlayback,
+  stopMonthPlayback,
+  synchronizeMonthPlaybackWithLocation,
+} from 'monthPlayback';
 import browser from 'webextension-polyfill';
 
 // Show in log when extension is loaded
@@ -22,12 +36,17 @@ let backgroundAutoPlay = false;
 let returnToChapter = true;
 let hideUI = false;
 let userInteracted = false;
+let monthPlaybackEnabled = false;
+let monthAdvanceInProgress = false;
+let monthButtonUpdateScheduled = false;
+let lastMonthButtonLocation = '';
 
 const HIDDEN_BACKGROUND_BUTTON: boolean = false;
 const RGB_COLOR_GREEN = 'rgb(11, 183, 118)';
 const TYPE_SUPPLEMENT_SUFFIX = '-plus';
 const REDIRECT_TIME = 3000;
 const COOL_TIME = 5000;
+const MONTH_PLAYBACK_BUTTON_ID = 'monthPlaybackButton';
 const BUTTON_STYLE = `
   position: fixed;
   z-index: 99999;
@@ -79,6 +98,15 @@ async function updateIsEnabled(): Promise<void> {
   }
   toggleExtension();
   updateButtons();
+}
+
+async function updateMonthPlaybackRuntimeState(): Promise<void> {
+  const state = await getMonthPlaybackState();
+  monthPlaybackEnabled =
+    state !== undefined &&
+    isMonthPlaybackOwnedByThisTab(state) &&
+    isMonthPlaybackRunning(state);
+  scheduleMonthPlaybackButtonUpdate(true);
 }
 
 function toggleExtension(): void {
@@ -165,6 +193,217 @@ async function createToggleButtons(): Promise<void> {
   );
 }
 
+function monthScopeEquals(
+  left: { year: number; month: number },
+  right: { year: number; month: number },
+): boolean {
+  return left.year === right.year && left.month === right.month;
+}
+
+function monthPlaybackButtonLabel(
+  month: number,
+  status: 'start' | 'running' | 'rescan' | 'completed' | 'paused' | 'other-tab',
+): string {
+  switch (status) {
+    case 'start':
+      return `${month}月を再生`;
+    case 'running':
+      return `${month}月再生: ON`;
+    case 'rescan':
+      return `${month}月を再スキャン`;
+    case 'completed':
+      return `${month}月: 完了`;
+    case 'paused':
+      return `${month}月を再開`;
+    case 'other-tab':
+      return `${month}月: 他タブで実行中`;
+  }
+}
+
+async function handleMonthPlaybackResult(
+  result: MonthPlaybackResult,
+): Promise<void> {
+  await updateMonthPlaybackRuntimeState();
+  switch (result.type) {
+    case 'navigating':
+      lastMovingVideoTime = Date.now();
+      logger.info('Moving to a video in the selected month.');
+      return;
+    case 'waiting-human': {
+      const tasks = result.blocked
+        .slice(0, 5)
+        .map((chapter) => {
+          const subject = chapter.subjectTitle || chapter.chapterTitle;
+          return `・${subject}: ${chapter.taskTitle || '確認が必要な教材'}`;
+        })
+        .join('\n');
+      const remaining = Math.max(0, result.blocked.length - 5);
+      const suffix = remaining > 0 ? `\nほか${remaining}件` : '';
+      window.alert(
+        `選択した月の現在再生可能な動画を再生しました。\n確認が必要な章: ${result.blocked.length}件\n\n${tasks}${suffix}\n\n確認テストなどを進めた後、再スキャンしてください。`,
+      );
+      return;
+    }
+    case 'completed-month':
+      window.alert(`${result.scope.month}月の必修動画をすべて再生しました。`);
+      return;
+    case 'paused':
+      logger.warn(result.message);
+      return;
+    case 'error':
+      window.alert(`月別再生を停止しました。\n${result.message}`);
+      logger.error(result.message);
+  }
+}
+
+async function runMonthAdvance(options?: {
+  blockedTaskTitle?: string;
+  blockedReason?: 'human-task' | 'locked' | 'unknown';
+  completedMovieId?: number;
+}): Promise<void> {
+  if (monthAdvanceInProgress) return;
+  monthAdvanceInProgress = true;
+  try {
+    const result = await advanceWithinSelectedMonth(options);
+    await handleMonthPlaybackResult(result);
+  } finally {
+    monthAdvanceInProgress = false;
+  }
+}
+
+async function handleMonthPlaybackButtonClick(): Promise<void> {
+  if (monthAdvanceInProgress) return;
+
+  const pageScope = getMonthScopeFromLocation();
+  const state = await getMonthPlaybackState();
+  const rememberedScope = await getRememberedMonthScope();
+  const owned = state !== undefined && isMonthPlaybackOwnedByThisTab(state);
+
+  if (state && !owned && isMonthPlaybackRunning(state)) {
+    window.alert('月別再生は別のタブで実行中です。');
+    return;
+  }
+
+  if (state && owned && isMonthPlaybackRunning(state)) {
+    if (pageScope && !monthScopeEquals(pageScope, state.scope)) {
+      const replace = window.confirm(
+        `${state.scope.month}月の再生を終了して、` +
+          `${pageScope.month}月を開始しますか？`,
+      );
+      if (!replace) return;
+      await stopMonthPlayback();
+    } else {
+      await stopMonthPlayback();
+      await updateMonthPlaybackRuntimeState();
+      return;
+    }
+  }
+
+  const scope =
+    pageScope ?? (owned ? state?.scope : undefined) ?? rememberedScope;
+  if (!scope) {
+    window.alert('月のレポート画面から開始してください。');
+    return;
+  }
+
+  monthAdvanceInProgress = true;
+  try {
+    const result = await startMonthPlayback(scope);
+    await handleMonthPlaybackResult(result);
+  } finally {
+    monthAdvanceInProgress = false;
+  }
+}
+
+async function updateMonthPlaybackButton(): Promise<void> {
+  const pageScope = getMonthScopeFromLocation();
+  const state = await getMonthPlaybackState();
+  const rememberedScope = await getRememberedMonthScope();
+  const owned = state !== undefined && isMonthPlaybackOwnedByThisTab(state);
+  const existing = document.getElementById(MONTH_PLAYBACK_BUTTON_ID);
+
+  if (hideUI) {
+    existing?.remove();
+    return;
+  }
+
+  const displayScope =
+    pageScope ??
+    (owned ? state?.scope : undefined) ??
+    rememberedScope ??
+    state?.scope;
+  const month = displayScope?.month;
+  const buttonBottom = '130px';
+
+  let label =
+    month === undefined ? '月別再生' : monthPlaybackButtonLabel(month, 'start');
+  if (state && !owned && isMonthPlaybackRunning(state)) {
+    label = monthPlaybackButtonLabel(state.scope.month, 'other-tab');
+  } else if (
+    state &&
+    owned &&
+    (isMonthPlaybackRunning(state) ||
+      pageScope === null ||
+      monthScopeEquals(pageScope, state.scope))
+  ) {
+    switch (state.status) {
+      case 'searching':
+      case 'navigating':
+      case 'playing':
+        label = monthPlaybackButtonLabel(state.scope.month, 'running');
+        break;
+      case 'waiting-human':
+      case 'error':
+        label = monthPlaybackButtonLabel(state.scope.month, 'rescan');
+        break;
+      case 'completed-month':
+        label = monthPlaybackButtonLabel(state.scope.month, 'completed');
+        break;
+      case 'paused':
+        label = monthPlaybackButtonLabel(state.scope.month, 'paused');
+        break;
+    }
+  }
+
+  if (existing) {
+    existing.textContent = label;
+    existing.style.bottom = buttonBottom;
+    existing.style.minWidth = '';
+    return;
+  }
+
+  const button = document.createElement('button');
+  button.id = MONTH_PLAYBACK_BUTTON_ID;
+  button.style.cssText = BUTTON_STYLE;
+  button.style.bottom = buttonBottom;
+  button.style.right = '40px';
+  button.textContent = label;
+  button.addEventListener('click', () => {
+    void handleMonthPlaybackButtonClick().catch(logger.error);
+  });
+  document.body.appendChild(button);
+}
+
+function scheduleMonthPlaybackButtonUpdate(force = false): void {
+  const locationKey = `${window.location.pathname}${window.location.search}`;
+  const buttonNeedsRestoring =
+    !hideUI && document.getElementById(MONTH_PLAYBACK_BUTTON_ID) === null;
+  if (
+    !force &&
+    locationKey === lastMonthButtonLocation &&
+    !buttonNeedsRestoring
+  ) {
+    return;
+  }
+  lastMonthButtonLocation = locationKey;
+  if (monthButtonUpdateScheduled) return;
+  monthButtonUpdateScheduled = true;
+  window.setTimeout(() => {
+    monthButtonUpdateScheduled = false;
+    void updateMonthPlaybackButton().catch(logger.error);
+  }, 0);
+}
+
 function updateButton(id: string, text: string, value: boolean): void {
   const button = document.getElementById(id);
   if (button !== null) {
@@ -184,7 +423,10 @@ function updateButtons(): void {
 
 void (async () => {
   await updateIsEnabled();
+  await synchronizeMonthPlaybackWithLocation();
+  await updateMonthPlaybackRuntimeState();
   await createToggleButtons();
+  await updateMonthPlaybackButton();
 })().catch(logger.error);
 
 browser.storage.onChanged.addListener((changes) => {
@@ -233,6 +475,7 @@ browser.storage.onChanged.addListener((changes) => {
         'autoPlayToggleButton',
         'extensionToggleButton',
         'backgroundAutoPlayToggleButton',
+        MONTH_PLAYBACK_BUTTON_ID,
       ]) {
         const button = document.getElementById(id);
         if (button) button.remove();
@@ -240,9 +483,24 @@ browser.storage.onChanged.addListener((changes) => {
     } else {
       // Recreate buttons if UI is shown
       void createToggleButtons();
+      scheduleMonthPlaybackButtonUpdate(true);
     }
   }
+  if (changes[MONTH_PLAYBACK_STATE_KEY] !== undefined) {
+    void updateMonthPlaybackRuntimeState().catch(logger.error);
+  }
+  if (changes[MONTH_PLAYBACK_SCOPE_KEY] !== undefined) {
+    scheduleMonthPlaybackButtonUpdate(true);
+  }
 });
+
+async function stopMonthPlaybackForMissingList(): Promise<void> {
+  await stopMonthPlayback();
+  await updateMonthPlaybackRuntimeState();
+  window.alert(
+    '教材一覧を確認できなかったため、月別再生を停止しました。ページを再読み込みしてから再開してください。',
+  );
+}
 
 function createPlayButton(video: HTMLMediaElement): void {
   if (hideUI) return;
@@ -253,7 +511,7 @@ function createPlayButton(video: HTMLMediaElement): void {
   const button = document.createElement('button');
   button.id = 'videoPlayButton';
   button.style.cssText = BUTTON_STYLE;
-  button.style.bottom = '130px';
+  button.style.bottom = '170px';
   button.style.right = '40px';
   button.innerHTML = '<span>Play Video</span>';
 
@@ -289,15 +547,32 @@ function handleVideoEnd(): void {
     previousBackgroundAutoPlay = false;
     logger.info('Video ended.');
 
+    const completedMovieId = getMovieIdFromLocation();
     const list = getList();
+    if (monthPlaybackEnabled && list.length === 0) {
+      void stopMonthPlaybackForMissingList().catch(logger.error);
+      return;
+    }
     const index = findIndex(list);
     if (index !== -1) {
-      moveElement(index + 1)
-        .then(() => {
-          logger.info('Moving to the next video.');
-          lastMovingVideoTime = Date.now();
-        })
-        .catch(logger.error);
+      const target = list[index];
+      if (!monthPlaybackEnabled || target.resourceKind === 'movie') {
+        moveElement(index + 1)
+          .then(() => {
+            logger.info('Moving to the next video.');
+            lastMovingVideoTime = Date.now();
+          })
+          .catch(logger.error);
+      } else {
+        void runMonthAdvance({
+          blockedTaskTitle: target.title,
+          blockedReason:
+            target.resourceKind === 'human-task' ? 'human-task' : 'unknown',
+          completedMovieId,
+        }).catch(logger.error);
+      }
+    } else if (monthPlaybackEnabled) {
+      void runMonthAdvance({ completedMovieId }).catch(logger.error);
     } else if (!completed) {
       completed = true;
       window.alert('All videos have been completed.');
@@ -314,6 +589,15 @@ function handleVideoEnd(): void {
       }
     }
   }
+}
+
+function getMovieIdFromLocation(): number | undefined {
+  const match = window.location.pathname.match(
+    /^\/courses\/\d+\/chapters\/\d+\/movie\/(\d+)\/?$/,
+  );
+  if (!match) return undefined;
+  const movieId = Number(match[1]);
+  return Number.isInteger(movieId) && movieId > 0 ? movieId : undefined;
 }
 
 let intervalId = setInterval(() => {
@@ -366,6 +650,7 @@ function getVideoPlayer(): HTMLMediaElement | null {
 }
 
 const observer = new MutationObserver(() => {
+  scheduleMonthPlaybackButtonUpdate();
   videoPlayer = null;
   isValidPath = undefined;
   intervalId = setInterval(() => {
@@ -407,6 +692,13 @@ interface ListItem {
   title: string;
   passed: boolean;
   type: string;
+  resourceKind: 'movie' | 'human-task' | 'unknown';
+}
+
+function getResourceKind(iconType: string): 'movie' | 'human-task' | 'unknown' {
+  if (iconType.startsWith('res-movie')) return 'movie';
+  if (iconType === 'res-exercise') return 'human-task';
+  return 'unknown';
 }
 
 function findIndex(data: ListItem[]): number {
@@ -449,7 +741,8 @@ function getList(): ListItem[] {
     const type = iconType.endsWith(TYPE_SUPPLEMENT_SUFFIX)
       ? 'supplement'
       : 'main';
-    return { title, passed, type };
+    const resourceKind = getResourceKind(iconType);
+    return { title, passed, type, resourceKind };
   });
 }
 
