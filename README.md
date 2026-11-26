@@ -34,6 +34,9 @@ All data will be analyzed from the currently displayed web page and moved to the
 
 ## How to use
 
+Use Node.js 24 LTS and pnpm 12.16.1 (pinned in `package.json`).
+Only Biome and esbuild dependency build scripts are permitted by `pnpm-workspace.yaml`.
+
 Install the required packages
 
 ```bash

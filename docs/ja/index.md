@@ -29,6 +29,9 @@
 
 ## 使用方法
 
+Node.js 24 LTS と pnpm 12.16.1 を使用してください（`package.json`で固定）。
+依存パッケージのビルドスクリプトは、`pnpm-workspace.yaml`でBiomeとesbuildのみ許可しています。
+
 必要なパッケージをインストール
 
 ```bash

@@ -3,6 +3,7 @@
   "version": "2.1.1",
   "main": "index.js",
   "type": "commonjs",
+  "packageManager": "pnpm@12.16.1",
   "scripts": {
     "remove": "node scripts/rm.js",
     "build": "pnpm run remove && node scripts/build.js",
@@ -33,8 +34,5 @@
     "glob": "^11.0.1",
     "typescript": "^5.8.2",
     "webextension-polyfill": "^0.12.0"
-  },
-  "pnpm": {
-    "onlyBuiltDependencies": ["@biomejs/biome", "esbuild"]
   }
 }
