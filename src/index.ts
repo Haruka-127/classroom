@@ -519,7 +519,6 @@ browser.storage.onChanged.addListener((changes) => {
       typeof changes.hideUI.newValue === 'boolean'
         ? changes.hideUI.newValue
         : hideUI;
-    window.alert(`UI buttons are now ${hideUI ? 'hidden' : 'visible'}`);
 
     // Remove existing buttons if UI is hidden
     if (hideUI) {
