@@ -52,7 +52,11 @@ pnpm build
 
 The selected month is remembered, and its button remains available on every
 ZEN Study page. You can use the same button to stop or restart that month's
-playback without returning to the monthly report page.
+playback without returning to the monthly report page. Stopping, disabling the
+extension, or leaving the scheduled video pauses automatic progression; it does
+not fall back to ordinary chapter playback. Click the month button to rescan and
+restart. If the owner tab was closed or left ZEN Study, another tab can restart
+that month using the same button.
 
 When the next required material is a confirmation test or report, the
 extension leaves that chapter pending and moves to another available video in

@@ -1,6 +1,40 @@
 import logger from 'logger';
 import browser from 'webextension-polyfill';
 
+// Use the browser's tab ID: sessionStorage is copied when a tab is duplicated.
+browser.runtime.onMessage.addListener(
+  (message: unknown, sender: browser.Runtime.MessageSender) => {
+    if (typeof message !== 'object' || message === null) return undefined;
+    const request = message as { type?: unknown; ownerId?: unknown };
+    if (request.type === 'classroom:get-tab-id') {
+      if (sender.tab?.id === undefined) return undefined;
+      return Promise.resolve({ ownerId: `tab:${sender.tab.id}` });
+    }
+    if (request.type === 'classroom:is-tab-open') {
+      const match =
+        typeof request.ownerId === 'string'
+          ? /^tab:(\d+)$/.exec(request.ownerId)
+          : null;
+      if (!match) return Promise.resolve({ open: false });
+      // A tab can still exist after navigating away from ZEN Study. Probe its
+      // content script rather than treating tabs.get() success as a live owner.
+      return browser.tabs
+        .sendMessage(Number(match[1]), { type: 'classroom:month-owner-alive' })
+        .then(
+          (response: unknown) => ({
+            open:
+              typeof response === 'object' &&
+              response !== null &&
+              'open' in response &&
+              response.open === true,
+          }),
+          () => ({ open: false }),
+        );
+    }
+    return undefined;
+  },
+);
+
 browser.runtime.onInstalled.addListener(() => {
   void browser.storage.local.get('enabled').then(() => {
     // Create the parent menu item

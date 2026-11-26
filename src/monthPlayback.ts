@@ -4,7 +4,8 @@ import browser from 'webextension-polyfill';
 const API_ORIGIN = 'https://api.nnn.ed.nico';
 export const MONTH_PLAYBACK_STATE_KEY = 'monthPlaybackState';
 export const MONTH_PLAYBACK_SCOPE_KEY = 'monthPlaybackScope';
-const OWNER_KEY = 'classroomMonthPlaybackOwner';
+let tabOwnerId: string | undefined;
+let ownerInitialization: Promise<void> | undefined;
 const STATE_SCHEMA_VERSION = 1;
 const MIN_REQUEST_INTERVAL = 300;
 const REQUEST_TIMEOUT = 15_000;
@@ -58,6 +59,8 @@ export type MonthPlaybackStatus =
 export interface MonthPlaybackState {
   schemaVersion: 1;
   ownerId: string;
+  // Optional only for states saved by older versions of the extension.
+  runId?: string;
   scope: MonthScope;
   chapters: ScopedChapter[];
   chapterCursor: number;
@@ -70,6 +73,7 @@ export interface MonthPlaybackState {
 }
 
 export type MonthPlaybackResult =
+  | { type: 'cancelled' }
   | { type: 'navigating'; target: MovieTarget }
   | { type: 'waiting-human'; blocked: BlockedChapter[] }
   | { type: 'completed-month'; scope: MonthScope }
@@ -139,6 +143,75 @@ class ApiError extends Error {
 const monthCache = new Map<string, CacheEntry<MonthlyReport>>();
 const chapterCache = new Map<string, CacheEntry<ChapterDetail>>();
 let lastApiRequestAt = 0;
+let operationGeneration = 0;
+let activeOperation: PlaybackOperation | undefined;
+let schedulerBusy = false;
+const activeApiControllers = new Set<AbortController>();
+let storageMutation = Promise.resolve();
+
+interface PlaybackOperation {
+  generation: number;
+  runId: string;
+  location: string;
+}
+
+class PlaybackCancelled extends Error {}
+class PlaybackUnavailable extends Error {}
+
+function locationKey(): string {
+  return `${window.location.pathname}${window.location.search}`;
+}
+
+function stateRunId(state: MonthPlaybackState): string {
+  return state.runId ?? `${state.ownerId}:${state.startedAt}`;
+}
+
+// Web Locks serialize acquisition and conditional writes across tabs. The
+// promise queue also serializes this document on browsers without Web Locks.
+function mutateState<T>(mutation: () => Promise<T>): Promise<T> {
+  const result = storageMutation.then(() => {
+    if (navigator.locks) {
+      return navigator.locks.request(
+        'classroom-month-playback-state',
+        mutation,
+      );
+    }
+    return mutation();
+  });
+  storageMutation = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
+
+function assertLocalOperation(operation: PlaybackOperation): void {
+  if (
+    operation.generation !== operationGeneration ||
+    activeOperation !== operation ||
+    operation.location !== locationKey()
+  ) {
+    throw new PlaybackCancelled(
+      'Month playback was stopped or the page changed.',
+    );
+  }
+}
+
+async function assertOperation(operation: PlaybackOperation): Promise<void> {
+  assertLocalOperation(operation);
+  const state = await getMonthPlaybackState();
+  const settings = await browser.storage.local.get('enabled');
+  assertLocalOperation(operation);
+  if (
+    !state ||
+    stateRunId(state) !== operation.runId ||
+    !isMonthPlaybackOwnedByThisTab(state) ||
+    !isMonthPlaybackRunning(state) ||
+    settings.enabled === false
+  ) {
+    throw new PlaybackCancelled('Month playback is no longer active.');
+  }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -195,14 +268,21 @@ function isAllowedApiPath(path: string): boolean {
   );
 }
 
-async function getApiJson(path: string, retry = true): Promise<unknown> {
+async function getApiJson(
+  path: string,
+  retry = true,
+  operation?: PlaybackOperation,
+): Promise<unknown> {
   if (!isAllowedApiPath(path)) {
     throw new ApiError('Blocked an API request outside the selected scope.');
   }
 
+  if (operation) await assertOperation(operation);
   await waitForRequestSlot();
+  if (operation) await assertOperation(operation);
 
   const controller = new AbortController();
+  activeApiControllers.add(controller);
   const timeout = window.setTimeout(() => {
     controller.abort();
   }, REQUEST_TIMEOUT);
@@ -211,10 +291,12 @@ async function getApiJson(path: string, retry = true): Promise<unknown> {
     const response = await fetch(`${API_ORIGIN}${path}`, {
       method: 'GET',
       credentials: 'include',
+      cache: 'no-store',
       headers: { accept: 'application/json' },
       signal: controller.signal,
     });
 
+    if (operation) await assertOperation(operation);
     if (response.status === 429) {
       throw new ApiError(
         'The server requested fewer requests. Month playback was paused.',
@@ -224,7 +306,7 @@ async function getApiJson(path: string, retry = true): Promise<unknown> {
 
     if (response.status >= 500 && retry) {
       await delay(1000);
-      return getApiJson(path, false);
+      return getApiJson(path, false, operation);
     }
 
     if (!response.ok) {
@@ -234,9 +316,11 @@ async function getApiJson(path: string, retry = true): Promise<unknown> {
       );
     }
 
-    return (await response.json()) as unknown;
+    const value: unknown = await response.json();
+    if (operation) await assertOperation(operation);
+    return value;
   } catch (error) {
-    if (error instanceof ApiError) {
+    if (error instanceof PlaybackCancelled || error instanceof ApiError) {
       throw error;
     }
     if (error instanceof DOMException && error.name === 'AbortError') {
@@ -244,6 +328,7 @@ async function getApiJson(path: string, retry = true): Promise<unknown> {
     }
     throw new ApiError(`Failed to read report data: ${String(error)}`);
   } finally {
+    activeApiControllers.delete(controller);
     window.clearTimeout(timeout);
   }
 }
@@ -327,6 +412,7 @@ function parseChapterDetail(value: unknown): ChapterDetail {
 async function fetchMonthlyReport(
   scope: MonthScope,
   forceRefresh = false,
+  operation?: PlaybackOperation,
 ): Promise<MonthlyReport> {
   const cacheKey = `${scope.year}:${scope.month}`;
   const cached = monthCache.get(cacheKey);
@@ -337,6 +423,8 @@ async function fetchMonthlyReport(
   const value = parseMonthlyReport(
     await getApiJson(
       `/v2/dashboard/report_progresses/monthly/${scope.year}/${scope.month}?service=basic`,
+      true,
+      operation,
     ),
   );
 
@@ -358,6 +446,7 @@ async function fetchMonthlyReport(
 async function fetchChapter(
   chapter: ScopedChapter,
   forceRefresh = false,
+  operation?: PlaybackOperation,
 ): Promise<ChapterDetail> {
   const cacheKey = chapterKey(chapter.courseId, chapter.chapterId);
   const cached = chapterCache.get(cacheKey);
@@ -368,6 +457,8 @@ async function fetchChapter(
   const value = parseChapterDetail(
     await getApiJson(
       `/v2/material/courses/${chapter.courseId}/chapters/${chapter.chapterId}`,
+      true,
+      operation,
     ),
   );
   chapterCache.set(cacheKey, {
@@ -503,6 +594,8 @@ function isMonthPlaybackState(value: unknown): value is MonthPlaybackState {
     value.schemaVersion === STATE_SCHEMA_VERSION &&
     typeof value.ownerId === 'string' &&
     value.ownerId.length > 0 &&
+    (value.runId === undefined ||
+      (typeof value.runId === 'string' && value.runId.length > 0)) &&
     isMonthScope(value.scope) &&
     Array.isArray(value.chapters) &&
     value.chapters.every(isScopedChapter) &&
@@ -522,17 +615,60 @@ function isMonthPlaybackState(value: unknown): value is MonthPlaybackState {
   );
 }
 
-function getOwnerId(): string {
-  const saved = window.sessionStorage.getItem(OWNER_KEY);
-  if (saved) return saved;
-  const ownerId = crypto.randomUUID();
-  window.sessionStorage.setItem(OWNER_KEY, ownerId);
-  return ownerId;
+export async function initializeMonthPlaybackOwner(): Promise<void> {
+  if (!ownerInitialization) {
+    ownerInitialization = (async () => {
+      const response: unknown = await browser.runtime.sendMessage({
+        type: 'classroom:get-tab-id',
+      });
+      if (
+        !isRecord(response) ||
+        typeof response.ownerId !== 'string' ||
+        !/^tab:\d+$/.test(response.ownerId)
+      ) {
+        throw new ApiError(
+          'Could not identify the playback tab. Reload the extension.',
+        );
+      }
+      tabOwnerId = response.ownerId;
+    })().catch((error: unknown) => {
+      ownerInitialization = undefined;
+      throw error;
+    });
+  }
+  await ownerInitialization;
 }
 
-async function saveState(state: MonthPlaybackState): Promise<void> {
-  state.updatedAt = Date.now();
-  await browser.storage.local.set({ [MONTH_PLAYBACK_STATE_KEY]: state });
+function getOwnerId(): string {
+  if (!tabOwnerId) throw new ApiError('Playback tab is not initialized.');
+  return tabOwnerId;
+}
+
+async function saveState(
+  state: MonthPlaybackState,
+  operation: PlaybackOperation,
+): Promise<void> {
+  await mutateState(async () => {
+    await assertOperation(operation);
+    state.updatedAt = Date.now();
+    await browser.storage.local.set({ [MONTH_PLAYBACK_STATE_KEY]: state });
+    // A local pause invalidates synchronously, even while storage is writing.
+    assertLocalOperation(operation);
+  });
+}
+
+function createOperation(state: MonthPlaybackState): PlaybackOperation {
+  const operation = {
+    generation: ++operationGeneration,
+    runId: stateRunId(state),
+    location: locationKey(),
+  };
+  activeOperation = operation;
+  return operation;
+}
+
+function cancelledResult(): MonthPlaybackResult {
+  return { type: 'cancelled' };
 }
 
 function addBlockedChapter(
@@ -574,10 +710,12 @@ function isTargetAllowed(
   );
 }
 
-function navigateToTarget(
+async function navigateToTarget(
   state: MonthPlaybackState,
   target: MovieTarget,
-): void {
+  operation: PlaybackOperation,
+): Promise<void> {
+  await assertOperation(operation);
   if (
     !isTargetAllowed(state, target) ||
     !isPositiveInteger(target.courseId) ||
@@ -586,6 +724,7 @@ function navigateToTarget(
   ) {
     throw new ApiError('Blocked navigation outside the selected month.');
   }
+  assertLocalOperation(operation);
   window.location.href =
     `/courses/${target.courseId}/chapters/${target.chapterId}` +
     `/movie/${target.movieId}`;
@@ -626,6 +765,7 @@ export function getMonthScopeFromLocation(): MonthScope | null {
 export async function getMonthPlaybackState(): Promise<
   MonthPlaybackState | undefined
 > {
+  await initializeMonthPlaybackOwner();
   const data = await browser.storage.local.get(MONTH_PLAYBACK_STATE_KEY);
   const value = data[MONTH_PLAYBACK_STATE_KEY] as unknown;
   if (value === undefined) return undefined;
@@ -665,48 +805,158 @@ export async function startMonthPlayback(
   if (!isMonthScope(scope)) {
     return { type: 'error', message: 'Invalid month was selected.' };
   }
-
+  if (schedulerBusy) return cancelledResult();
+  schedulerBusy = true;
+  const operation: PlaybackOperation = {
+    generation: ++operationGeneration,
+    runId: crypto.randomUUID(),
+    location: locationKey(),
+  };
+  activeOperation = operation;
+  let state: MonthPlaybackState | undefined;
   try {
-    await rememberMonthScope(scope);
-    monthCache.delete(`${scope.year}:${scope.month}`);
-    chapterCache.clear();
-    const report = await fetchMonthlyReport(scope, true);
+    await initializeMonthPlaybackOwner();
+    assertLocalOperation(operation);
     const now = Date.now();
-    const state: MonthPlaybackState = {
+    state = {
       schemaVersion: 1,
+      runId: operation.runId,
       ownerId: getOwnerId(),
       scope,
-      chapters: createScopedChapters(report),
+      chapters: [],
       chapterCursor: 0,
       blocked: [],
       status: 'searching',
       startedAt: now,
       updatedAt: now,
     };
-    await saveState(state);
-    return advanceWithinSelectedMonth();
+    const reserved = state;
+    await mutateState(async () => {
+      const existing = await getMonthPlaybackState();
+      const settings = await browser.storage.local.get('enabled');
+      assertLocalOperation(operation);
+      if (settings.enabled === false) {
+        throw new PlaybackCancelled('The extension is disabled.');
+      }
+      if (
+        existing &&
+        !isMonthPlaybackOwnedByThisTab(existing) &&
+        isMonthPlaybackRunning(existing)
+      ) {
+        const owner: unknown = await browser.runtime.sendMessage({
+          type: 'classroom:is-tab-open',
+          ownerId: existing.ownerId,
+        });
+        assertLocalOperation(operation);
+        if (!isRecord(owner) || owner.open !== false) {
+          throw new PlaybackUnavailable(
+            '月別再生は別のタブで実行中です。そのタブで停止してから再開してください。',
+          );
+        }
+      }
+      await browser.storage.local.set({ [MONTH_PLAYBACK_STATE_KEY]: reserved });
+      assertLocalOperation(operation);
+    });
+    await assertOperation(operation);
+    await rememberMonthScope(scope);
+    monthCache.delete(`${scope.year}:${scope.month}`);
+    chapterCache.clear();
+    const report = await fetchMonthlyReport(scope, true, operation);
+    state.chapters = createScopedChapters(report);
+    await saveState(state, operation);
+    return await advanceState(state, operation);
   } catch (error) {
+    if (error instanceof PlaybackCancelled) return cancelledResult();
+    if (error instanceof PlaybackUnavailable)
+      return { type: 'paused', message: error.message };
+    if (state) {
+      state.status = 'error';
+      try {
+        await saveState(state, operation);
+      } catch (saveError) {
+        if (saveError instanceof PlaybackCancelled) return cancelledResult();
+        logger.error(saveError);
+      }
+    }
     return { type: 'error', message: errorMessage(error) };
+  } finally {
+    if (activeOperation === operation) activeOperation = undefined;
+    schedulerBusy = false;
   }
 }
 
-export async function advanceWithinSelectedMonth(options?: {
-  blockedTaskTitle?: string;
-  blockedReason?: BlockedReason;
+interface AdvanceOptions {
   completedMovieId?: number;
-}): Promise<MonthPlaybackResult> {
-  const state = await getMonthPlaybackState();
-  if (!state) {
-    return { type: 'paused', message: 'Month playback is not active.' };
-  }
-  if (!isMonthPlaybackOwnedByThisTab(state)) {
-    return {
-      type: 'paused',
-      message: 'Month playback is active in another tab.',
-    };
-  }
+}
 
+function locationMatchesTarget(state: MonthPlaybackState): boolean {
+  const match = window.location.pathname.match(
+    /^\/courses\/(\d+)\/chapters\/(\d+)\/movie\/(\d+)\/?$/,
+  );
+  if (!match) return false;
+  const courseId = Number(match[1]);
+  const chapterId = Number(match[2]);
+  const movieId = Number(match[3]);
+  return (
+    isPositiveInteger(movieId) &&
+    state.activeChapterKey === chapterKey(courseId, chapterId) &&
+    state.activeMovieId === movieId &&
+    isTargetAllowed(state, { courseId, chapterId, movieId })
+  );
+}
+
+export async function advanceWithinSelectedMonth(
+  options?: AdvanceOptions,
+): Promise<MonthPlaybackResult> {
+  if (schedulerBusy) return cancelledResult();
+  schedulerBusy = true;
+  let operation: PlaybackOperation | undefined;
+  const generation = operationGeneration;
+  const location = locationKey();
   try {
+    const state = await getMonthPlaybackState();
+    if (
+      generation !== operationGeneration ||
+      location !== locationKey() ||
+      !state ||
+      !isMonthPlaybackOwnedByThisTab(state) ||
+      !isMonthPlaybackRunning(state)
+    )
+      return cancelledResult();
+
+    // An end event must belong to the exact movie the scheduler selected.
+    // Never infer completion from a stale DOM list or a route without an ID.
+    if (
+      !locationMatchesTarget(state) ||
+      options?.completedMovieId === undefined ||
+      options.completedMovieId !== state.activeMovieId
+    ) {
+      await pauseMonthPlayback();
+      return {
+        type: 'paused',
+        message:
+          '再生中の動画を確認できなかったため、一時停止しました。月のボタンから再開してください。',
+      };
+    }
+    operation = createOperation(state);
+    await assertOperation(operation);
+    return await advanceState(state, operation, options);
+  } catch (error) {
+    if (error instanceof PlaybackCancelled) return cancelledResult();
+    return { type: 'error', message: errorMessage(error) };
+  } finally {
+    if (activeOperation === operation) activeOperation = undefined;
+    schedulerBusy = false;
+  }
+}
+
+async function advanceState(
+  state: MonthPlaybackState,
+  operation: PlaybackOperation,
+  options?: AdvanceOptions,
+): Promise<MonthPlaybackResult> {
+  try {
+    await assertOperation(operation);
     // Chapters blocked during this pass were just inspected and must not be
     // immediately requested again.
     const recheckableBlockedKeys = new Set(
@@ -714,6 +964,7 @@ export async function advanceWithinSelectedMonth(options?: {
         chapterKey(chapter.courseId, chapter.chapterId),
       ),
     );
+    const inspectedChapterKeys = new Set<string>();
     const previousActiveChapterKey = state.activeChapterKey;
     if (previousActiveChapterKey) {
       const activeChapterIndex = state.chapters.findIndex(
@@ -726,26 +977,10 @@ export async function advanceWithinSelectedMonth(options?: {
       }
     }
 
-    if (previousActiveChapterKey && options?.blockedTaskTitle !== undefined) {
-      const activeChapter = state.chapters.find(
-        (chapter) =>
-          chapterKey(chapter.courseId, chapter.chapterId) ===
-          previousActiveChapterKey,
-      );
-      if (activeChapter) {
-        addBlockedChapter(
-          state,
-          activeChapter,
-          options.blockedReason ?? 'human-task',
-          options.blockedTaskTitle,
-        );
-      }
-    }
-
-    state.activeChapterKey = undefined;
-    state.activeMovieId = undefined;
+    // Keep the active target while checking progress. A paused scan must not
+    // lose the movie/chapter whose completion still needs confirmation.
     state.status = 'searching';
-    await saveState(state);
+    await saveState(state, operation);
 
     for (
       let index = state.chapterCursor;
@@ -758,23 +993,38 @@ export async function advanceWithinSelectedMonth(options?: {
         scopedChapter.courseId,
         scopedChapter.chapterId,
       );
+      inspectedChapterKeys.add(currentChapterKey);
+      await assertOperation(operation);
       const shouldRefreshActiveChapter =
-        options?.completedMovieId !== undefined &&
         currentChapterKey === previousActiveChapterKey;
       let inspection = inspectChapter(
-        await fetchChapter(scopedChapter, shouldRefreshActiveChapter),
+        await fetchChapter(
+          scopedChapter,
+          shouldRefreshActiveChapter ||
+            recheckableBlockedKeys.has(currentChapterKey),
+          operation,
+        ),
       );
+      await assertOperation(operation);
 
-      if (shouldRefreshActiveChapter) {
+      if (
+        shouldRefreshActiveChapter &&
+        options?.completedMovieId !== undefined
+      ) {
         for (const retryDelay of CHAPTER_PROGRESS_RETRY_DELAYS) {
-          if (
-            inspection.type !== 'movie' ||
-            inspection.movieId !== options.completedMovieId
-          ) {
-            break;
-          }
+          // Completion and unlocking the next movie may be reflected in
+          // separate responses. Give both a bounded chance to catch up.
+          const progressPending =
+            (inspection.type === 'movie' &&
+              inspection.movieId === options.completedMovieId) ||
+            (inspection.type === 'blocked' && inspection.reason === 'locked');
+          if (!progressPending) break;
           await delay(retryDelay);
-          inspection = inspectChapter(await fetchChapter(scopedChapter, true));
+          await assertOperation(operation);
+          inspection = inspectChapter(
+            await fetchChapter(scopedChapter, true, operation),
+          );
+          await assertOperation(operation);
         }
 
         if (
@@ -782,7 +1032,7 @@ export async function advanceWithinSelectedMonth(options?: {
           inspection.movieId === options.completedMovieId
         ) {
           state.status = 'paused';
-          await saveState(state);
+          await saveState(state, operation);
           return {
             type: 'paused',
             message:
@@ -794,7 +1044,7 @@ export async function advanceWithinSelectedMonth(options?: {
       if (inspection.type === 'completed') {
         removeBlockedChapter(state, scopedChapter);
         state.chapterCursor = index + 1;
-        await saveState(state);
+        await saveState(state, operation);
         continue;
       }
 
@@ -806,7 +1056,7 @@ export async function advanceWithinSelectedMonth(options?: {
           inspection.taskTitle,
         );
         state.chapterCursor = index + 1;
-        await saveState(state);
+        await saveState(state, operation);
         continue;
       }
 
@@ -827,8 +1077,8 @@ export async function advanceWithinSelectedMonth(options?: {
       );
       state.activeMovieId = target.movieId;
       state.status = 'navigating';
-      await saveState(state);
-      navigateToTarget(state, target);
+      await saveState(state, operation);
+      await navigateToTarget(state, target, operation);
       return { type: 'navigating', target };
     }
 
@@ -840,7 +1090,10 @@ export async function advanceWithinSelectedMonth(options?: {
       (left, right) => left.order - right.order,
     )) {
       const key = chapterKey(blockedChapter.courseId, blockedChapter.chapterId);
-      if (!recheckableBlockedKeys.has(key)) continue;
+      if (!recheckableBlockedKeys.has(key) || inspectedChapterKeys.has(key))
+        continue;
+      inspectedChapterKeys.add(key);
+      await assertOperation(operation);
 
       const chapterIndex = state.chapters.findIndex(
         (chapter) => chapterKey(chapter.courseId, chapter.chapterId) === key,
@@ -852,8 +1105,9 @@ export async function advanceWithinSelectedMonth(options?: {
 
       const scopedChapter = state.chapters[chapterIndex];
       const inspection = inspectChapter(
-        await fetchChapter(scopedChapter, true),
+        await fetchChapter(scopedChapter, true, operation),
       );
+      await assertOperation(operation);
       if (inspection.type === 'completed') {
         removeBlockedChapter(state, scopedChapter);
         continue;
@@ -882,71 +1136,99 @@ export async function advanceWithinSelectedMonth(options?: {
       state.activeChapterKey = key;
       state.activeMovieId = target.movieId;
       state.status = 'navigating';
-      await saveState(state);
-      navigateToTarget(state, target);
+      await saveState(state, operation);
+      await navigateToTarget(state, target, operation);
       return { type: 'navigating', target };
     }
 
     if (state.blocked.length > 0) {
       state.status = 'waiting-human';
-      await saveState(state);
+      await saveState(state, operation);
       return { type: 'waiting-human', blocked: state.blocked };
     }
 
     state.status = 'completed-month';
-    await saveState(state);
+    await saveState(state, operation);
     return { type: 'completed-month', scope: state.scope };
   } catch (error) {
+    if (error instanceof PlaybackCancelled) return cancelledResult();
     state.status = 'error';
-    await saveState(state).catch(logger.error);
+    try {
+      await saveState(state, operation);
+    } catch (saveError) {
+      if (saveError instanceof PlaybackCancelled) return cancelledResult();
+      logger.error(saveError);
+    }
     return { type: 'error', message: errorMessage(error) };
   }
 }
 
+export async function pauseMonthPlayback(): Promise<void> {
+  // Invalidate before the first await so even an in-flight write cannot lead
+  // to navigation. The serialized pause write follows that write.
+  const generation = ++operationGeneration;
+  activeOperation = undefined;
+  for (const controller of activeApiControllers) controller.abort();
+  await mutateState(async () => {
+    const state = await getMonthPlaybackState();
+    if (
+      generation !== operationGeneration ||
+      !state ||
+      !isMonthPlaybackOwnedByThisTab(state) ||
+      !isMonthPlaybackRunning(state)
+    )
+      return;
+    state.status = 'paused';
+    state.updatedAt = Date.now();
+    await browser.storage.local.set({ [MONTH_PLAYBACK_STATE_KEY]: state });
+  });
+}
+
 export async function stopMonthPlayback(): Promise<void> {
-  const state = await getMonthPlaybackState();
-  if (state && isMonthPlaybackOwnedByThisTab(state)) {
-    await browser.storage.local.remove(MONTH_PLAYBACK_STATE_KEY);
-  }
+  // Retain the scope/state so stopping does not silently switch back to the
+  // legacy chapter auto-advance on the next ended event.
+  await pauseMonthPlayback();
 }
 
 export async function synchronizeMonthPlaybackWithLocation(): Promise<void> {
+  const location = locationKey();
   const state = await getMonthPlaybackState();
   if (
+    location !== locationKey() ||
     !state ||
     !isMonthPlaybackOwnedByThisTab(state) ||
     !isMonthPlaybackRunning(state)
-  ) {
+  )
+    return;
+
+  // Searching is valid only while an operation in this document is running.
+  // Reloading halfway through a scan must not leave an orphaned ON state.
+  if (
+    activeOperation &&
+    stateRunId(state) === activeOperation.runId &&
+    location === activeOperation.location
+  )
+    return;
+
+  if (!locationMatchesTarget(state) || state.status === 'searching') {
+    await pauseMonthPlayback();
     return;
   }
+  if (state.status === 'playing') return;
 
-  const match = window.location.pathname.match(
-    /^\/courses\/(\d+)\/chapters\/(\d+)\/movie(?:\/(\d+))?\/?$/,
-  );
-  if (!match) return;
-
-  const courseId = Number(match[1]);
-  const chapterId = Number(match[2]);
-  const movieId = match[3] === undefined ? undefined : Number(match[3]);
-  const key = chapterKey(courseId, chapterId);
-  const allowed = state.chapters.some(
-    (chapter) =>
-      chapter.courseId === courseId && chapter.chapterId === chapterId,
-  );
-
-  if (!allowed || state.activeChapterKey !== key) {
-    state.status = 'paused';
-    await saveState(state);
-    return;
-  }
-
-  if (movieId !== undefined && !isPositiveInteger(movieId)) {
-    state.status = 'paused';
-    await saveState(state);
-    return;
-  }
-
-  state.status = 'playing';
-  if (movieId !== undefined) state.activeMovieId = movieId;
-  await saveState(state);
+  await mutateState(async () => {
+    const current = await getMonthPlaybackState();
+    if (
+      location !== locationKey() ||
+      !current ||
+      stateRunId(current) !== stateRunId(state) ||
+      !isMonthPlaybackOwnedByThisTab(current) ||
+      current.status !== 'navigating' ||
+      !locationMatchesTarget(current)
+    )
+      return;
+    current.status = 'playing';
+    current.updatedAt = Date.now();
+    await browser.storage.local.set({ [MONTH_PLAYBACK_STATE_KEY]: current });
+  });
 }
