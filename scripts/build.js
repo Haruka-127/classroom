@@ -1,8 +1,10 @@
-const { build } = require("esbuild");
-const glob = require("glob");
 const fs = require("node:fs");
-const archiver = require("archiver");
-const entryPoints = glob.sync("./src/**/*.ts");
+const path = require("node:path");
+const { pipeline } = require("node:stream/promises");
+const { build } = require("esbuild");
+const { globSync } = require("glob");
+const { ZipFile } = require("yazl");
+const entryPoints = globSync("./src/**/*.ts");
 
 const config = {
   entryPoints,
@@ -66,26 +68,25 @@ const config = {
     }
 
     // Create a zip file
-    await new Promise((resolve, reject) => {
-      const output = fs.createWriteStream("./dist/firefox.zip");
-      const archive = archiver("zip", {
-        zlib: { level: 9 }, // Sets the compression level.
-      });
+    const firefoxDir = "./dist/firefox";
+    const archive = new ZipFile();
+    archive.on("error", (error) => archive.outputStream.destroy(error));
+    for (const name of globSync("**/*", { cwd: firefoxDir, dot: true }).sort()) {
+      const file = path.join(firefoxDir, name);
+      if (fs.statSync(file).isDirectory()) {
+        archive.addEmptyDirectory(name);
+      } else {
+        archive.addFile(file, name, { compressionLevel: 9 });
+      }
+    }
+    const writeZip = pipeline(
+      archive.outputStream,
+      fs.createWriteStream("./dist/firefox.zip"),
+    );
+    archive.end();
+    await writeZip;
 
-      output.on("close", resolve);
-      output.on("error", reject);
-
-      archive.on("warning", (err) => {
-        if (err.code !== "ENOENT") reject(err);
-      });
-      archive.on("error", reject);
-
-      archive.pipe(output);
-      archive.directory("./dist/firefox", false);
-      archive.finalize().catch(reject);
-    });
-
-    fs.rmSync("./dist/firefox", { recursive: true });
+    fs.rmSync(firefoxDir, { recursive: true });
   } catch (err) {
     console.error(err);
     process.exitCode = 1;
